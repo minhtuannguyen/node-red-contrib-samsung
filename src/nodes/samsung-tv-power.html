@@ -72,7 +72,8 @@
         <span style="margin-left:6px;color:#aaa">seconds &nbsp;(0 = off)</span>
         <div class="form-tips" style="margin-top:4px">
             Checks the TV periodically and sends a message on output 1 when it was switched
-            on/off outside of Node-RED (remote, auto-off, power loss).
+            on/off outside of Node-RED (remote, auto-off, power loss). Keep it at 30&nbsp;s or less
+            on TVs without a PowerState field, otherwise a muted TV may be reported as off.
         </div>
     </div>
 </script>

@@ -3658,6 +3658,9 @@ var require_samsung_remote = __commonJS({
     var INFO_PATH = "/api/v2/";
     var REMOTE_PATH = "/api/v2/channels/samsung.remote.control";
     var APP_PATH = "/api/v2/applications/";
+    var DMR_PORT = 9197;
+    var DMR_RENDERING_PATH = "/upnp/control/RenderingControl1";
+    var GET_MUTE_BODY = '<?xml version="1.0"?><s:Envelope xmlns:s="http://schemas.xmlsoap.org/soap/envelope/" s:encodingStyle="http://schemas.xmlsoap.org/soap/encoding/"><s:Body><u:GetMute xmlns:u="urn:schemas-upnp-org:service:RenderingControl:1"><InstanceID>0</InstanceID><Channel>Master</Channel></u:GetMute></s:Body></s:Envelope>';
     var CONNECT_TIMEOUT_MS = 3e3;
     var SEND_KEY_TIMEOUT_MS = 3e3;
     var POST_CONNECT_DELAY_MS = 1e3;
@@ -3746,6 +3749,48 @@ var require_samsung_remote = __commonJS({
             resolve(null);
           });
           req.on("error", () => resolve(null));
+        });
+      }
+      // ------------------------------------------------------------------ //
+      // UPnP (DMR) mute state
+      // ------------------------------------------------------------------ //
+      /**
+       * Read the UPnP RenderingControl mute flag (port 9197).
+       * TVs without a PowerState field report Mute=1 while in standby.
+       * @returns {Promise<0|1|null>} null when the DMR service is not reachable
+       */
+      getMute(timeout = 2e3) {
+        return new Promise((resolve) => {
+          const req = http.request({
+            host: this.ip,
+            port: DMR_PORT,
+            path: DMR_RENDERING_PATH,
+            method: "POST",
+            timeout,
+            headers: {
+              "Content-Type": 'text/xml; charset="utf-8"',
+              "SOAPACTION": '"urn:schemas-upnp-org:service:RenderingControl:1#GetMute"',
+              "Content-Length": Buffer.byteLength(GET_MUTE_BODY)
+            }
+          }, (res) => {
+            res.on("error", () => {
+            });
+            let body = "";
+            res.setEncoding("utf8");
+            res.on("data", (chunk) => {
+              body += chunk;
+            });
+            res.on("end", () => {
+              const m = res.statusCode === 200 && /<CurrentMute>\s*([01])\s*</.exec(body);
+              resolve(m ? Number(m[1]) : null);
+            });
+          });
+          req.on("timeout", () => {
+            req.destroy();
+            resolve(null);
+          });
+          req.on("error", () => resolve(null));
+          req.end(GET_MUTE_BODY);
         });
       }
       // ------------------------------------------------------------------ //

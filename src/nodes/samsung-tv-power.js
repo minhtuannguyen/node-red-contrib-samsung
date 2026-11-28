@@ -25,7 +25,9 @@ const SETTLE_MS = 20000;
 const KEY_GAP_MS = 20000;
 const MAX_KEY_PRESSES = 2;
 // In standby, give a WoL packet this long to wake the TV before falling back to KEY_POWER.
-const WOL_GRACE_MS = 6000;
+const WOL_GRACE_MS = 4000;
+// Must stay below the ~50 s DMR outage of a real power-off and above the monitor poll interval.
+const MUTED_ON_WINDOW_MS = 40000;
 // Standby must persist this long before KEY_POWER (filters transient 'standby' while booting).
 const STANDBY_MIN_MS = 2000;
 // Extra time granted once the TV shows up on the network during power-on.
@@ -96,6 +98,7 @@ module.exports = function (RED) {
         let lastAction  = null;  // { on: boolean, at: ms } — last WoL / KEY_POWER sent by this node
         let lastKnown   = null;  // last observed state
         let reportedOn  = null;  // last on/off value sent on output 1
+        let onSeenAt    = 0;     // last 'on' reading with no DMR outage since
         let closed      = false;
 
         function showState(state) {
@@ -112,19 +115,30 @@ module.exports = function (RED) {
 
         /** @returns {Promise<'on'|'standby'|'booting'|'offline'>} never rejects */
         async function probeState() {
-            if (!(await remote.ping(1500))) return 'offline';
+            if (!(await remote.ping(1500))) {
+                onSeenAt = 0;
+                return 'offline';
+            }
             const info = await remote.getInfo();
             if (info && info.powerState === 'standby') return 'standby';
             if (info && info.powerState) return 'on';
-            // NIC up but PowerState missing (cold boot, or model without that field):
-            // an open remote-control channel means the TV is on.
-            try {
-                const { ws } = await node.configNode.connect();
-                remote.disconnect(ws);
-                return 'on';
-            } catch (_) {
+
+            // No PowerState field (e.g. 2018 models): REST and WebSocket also answer in
+            // standby, so use UPnP mute — the TV always reports Mute=1 while in standby.
+            const mute = await remote.getMute();
+            if (mute === null) {
+                // REST up but DMR down: TV is booting or shutting down.
+                onSeenAt = 0;
                 return 'booting';
             }
+            const now = Date.now();
+            // Mute=1 right after an 'on' reading without DMR loss in between = on and muted;
+            // a real power-off always takes DMR down for ~50 s.
+            if (mute === 0 || (onSeenAt && now - onSeenAt <= MUTED_ON_WINDOW_MS)) {
+                onSeenAt = now;
+                return 'on';
+            }
+            return 'standby';
         }
 
         async function readState(op, confirmOffline) {

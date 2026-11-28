@@ -108,7 +108,8 @@ var POLL_MS = 2500;
 var SETTLE_MS = 2e4;
 var KEY_GAP_MS = 2e4;
 var MAX_KEY_PRESSES = 2;
-var WOL_GRACE_MS = 6e3;
+var WOL_GRACE_MS = 4e3;
+var MUTED_ON_WINDOW_MS = 4e4;
 var STANDBY_MIN_MS = 2e3;
 var REACHABLE_WINDOW_MS = 45e3;
 var OFF_WINDOW_MS = 45e3;
@@ -173,6 +174,7 @@ module.exports = function(RED) {
     let lastAction = null;
     let lastKnown = null;
     let reportedOn = null;
+    let onSeenAt = 0;
     let closed = false;
     function showState(state) {
       node.status(STATE_STATUS[state] || STATE_STATUS.offline);
@@ -181,17 +183,24 @@ module.exports = function(RED) {
       node.status({ fill: "yellow", shape: "ring", text: text + " (" + Math.round((Date.now() - start2) / 1e3) + "s)" });
     }
     async function probeState() {
-      if (!await remote.ping(1500)) return "offline";
+      if (!await remote.ping(1500)) {
+        onSeenAt = 0;
+        return "offline";
+      }
       const info = await remote.getInfo();
       if (info && info.powerState === "standby") return "standby";
       if (info && info.powerState) return "on";
-      try {
-        const { ws } = await node.configNode.connect();
-        remote.disconnect(ws);
-        return "on";
-      } catch (_) {
+      const mute = await remote.getMute();
+      if (mute === null) {
+        onSeenAt = 0;
         return "booting";
       }
+      const now = Date.now();
+      if (mute === 0 || onSeenAt && now - onSeenAt <= MUTED_ON_WINDOW_MS) {
+        onSeenAt = now;
+        return "on";
+      }
+      return "standby";
     }
     async function readState(op, confirmOffline) {
       let state = await probeState();
