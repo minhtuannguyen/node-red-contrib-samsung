@@ -139,23 +139,42 @@ Controls the power state of the TV with Wake-on-LAN support.
 
 | TV state | Action taken |
 |---|---|
-| Hard off (port unreachable) | Wake-on-LAN magic packet sent — requires MAC address in config |
-| Soft standby (port reachable, PowerState = standby) | `KEY_POWER` via WebSocket |
+| Offline (no power / just plugged in) | Wake-on-LAN every *Retry interval* until the TV appears on the network |
+| Booting (network up, firmware not ready) | Wait, keep sending Wake-on-LAN |
+| Standby | Wake-on-LAN first; `KEY_POWER` only if still in standby after a few seconds (max. 2 presses, 20 s apart) |
 | Already on | No action |
 
 **Power-off behaviour**
 
 | TV state | Action taken |
 |---|---|
-| Hard off (unreachable) | No action — already off, no error |
-| On or standby | `KEY_POWER` via WebSocket |
+| Standby / offline | No action — already off, no error |
+| On | `KEY_POWER`, then wait for standby/offline |
+| Just woken by this node | Keep watching and switch off as soon as it comes up |
 
-**Output**
+The newest command always wins (an `off` cancels a running power-on); repeated identical commands are ignored.
+With *State poll* > 0 the node also reports on/off changes made outside Node-RED.
+
+**Output 1** — always the verified state (also when a command failed, so e.g. HomeKit stays in sync)
 
 | Property | Type | Description |
 |---|---|---|
 | `msg.payload` | `boolean` | `true` = on, `false` = off |
-| `msg.state` | `string` | `"on"`, `"standby"`, or `"offline"` |
+| `msg.state` | `string` | `"on"`, `"standby"`, `"booting"` or `"offline"` |
+| `msg.error` | `string` | Only set if the requested state was not reached |
+| `msg.source` | `string` | `"monitor"` when emitted by the state poll |
+
+**Output 2** — errors (`msg.error`)
+
+**HomeKit (node-red-contrib-homekit-bridged)**: only forward real user actions to this node, otherwise
+HomeKit `get` requests and pass-through echoes are interpreted as commands:
+
+```js
+if (!msg.hap || !msg.hap.session || !msg.hap.event || msg.hap.event.name !== 'set') return null;
+if (!msg.payload || !msg.payload.hasOwnProperty('Active')) return null;
+msg.payload = msg.payload.Active === 1 ? 'on' : 'off';
+return msg;
+```
 
 ---
 

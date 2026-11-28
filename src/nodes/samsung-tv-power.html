@@ -7,6 +7,7 @@
             defaultAction:       { value: 'toggle' },
             wakeRetries:         { value: 12 },
             wakeRetryInterval:   { value: 8 },
+            pollInterval:        { value: 30 },
         },
         inputs: 1,
         outputs: 2,
@@ -49,15 +50,30 @@
         <input type="number" id="node-input-wakeRetries" min="0" max="30" style="width:70px">
         <span style="margin-left:6px;color:#aaa">times &nbsp;(0 = fire-and-forget)</span>
         <div class="form-tips" style="margin-top:4px">
-            When TV is offline, how many times to check if it has appeared on the network
-            before giving up. Used after Wake-on-LAN or a power-plug event.
+            When the TV is offline, how many Wake-on-LAN intervals to wait for it to appear
+            on the network before giving up (0 = send one wake signal and report on immediately).
         </div>
     </div>
 
     <div class="form-row">
         <label for="node-input-wakeRetryInterval"><i class="fa fa-clock-o"></i> Retry interval</label>
         <input type="number" id="node-input-wakeRetryInterval" min="1" max="120" style="width:70px">
-        <span style="margin-left:6px;color:#aaa">seconds between checks</span>
+        <span style="margin-left:6px;color:#aaa">seconds between Wake-on-LAN packets</span>
+        <div class="form-tips" style="margin-top:4px">
+            Power-on waits up to <em>retries &times; interval</em> seconds for the TV to appear on the network
+            (plus 45&nbsp;s once it is reachable). Use at least 90&nbsp;s if the TV gets its mains power
+            from a smart plug at the same time.
+        </div>
+    </div>
+
+    <div class="form-row">
+        <label for="node-input-pollInterval"><i class="fa fa-eye"></i> State poll</label>
+        <input type="number" id="node-input-pollInterval" min="0" max="3600" style="width:70px">
+        <span style="margin-left:6px;color:#aaa">seconds &nbsp;(0 = off)</span>
+        <div class="form-tips" style="margin-top:4px">
+            Checks the TV periodically and sends a message on output 1 when it was switched
+            on/off outside of Node-RED (remote, auto-off, power loss).
+        </div>
     </div>
 </script>
 
@@ -84,43 +100,55 @@
     </dl>
 
     <h3>Outputs</h3>
-    <dl class="message-properties">
-        <dt>payload <span class="property-type">boolean</span></dt>
-        <dd>
-            <code>true</code> if the TV is (or was asked to be) on,
-            <code>false</code> if off.
-        </dd>
-        <dt>state <span class="property-type">string</span></dt>
-        <dd>
-            <code>"on"</code>, <code>"standby"</code>, or <code>"offline"</code> &mdash;
-            the detected state before the action, or the expected state after.
-        </dd>
-    </dl>
+    <ol class="node-ports">
+        <li>State
+            <dl class="message-properties">
+                <dt>payload <span class="property-type">boolean</span></dt>
+                <dd>verified state: <code>true</code> = on, <code>false</code> = off (also after a failed command)</dd>
+                <dt>state <span class="property-type">string</span></dt>
+                <dd><code>"on"</code>, <code>"standby"</code>, <code>"booting"</code> or <code>"offline"</code></dd>
+                <dt class="optional">error <span class="property-type">string</span></dt>
+                <dd>set when the requested state was not reached</dd>
+                <dt class="optional">source <span class="property-type">string</span></dt>
+                <dd><code>"monitor"</code> when the change was detected by the state poll</dd>
+            </dl>
+        </li>
+        <li>Error
+            <dl class="message-properties">
+                <dt>error <span class="property-type">string</span></dt>
+                <dd>reason the command failed</dd>
+            </dl>
+        </li>
+    </ol>
 
     <h3>Power-on behaviour</h3>
     <ul>
-        <li><b>TV offline</b> (hard off / just plugged in) &rarr; sends Wake-on-LAN (if MAC configured),
-            then retries every <em>Retry interval</em> seconds up to <em>Wake retries</em> times
-            until the TV appears on the network. WoL packet is re-sent each retry cycle
-            (UDP is unreliable). Without MAC, just waits and checks.</li>
-        <li><b>TV in standby</b> (soft off, port 8001 reachable) &rarr; <code>KEY_POWER</code> via WebSocket</li>
-        <li><b>TV already on</b> &rarr; no action</li>
+        <li><b>TV offline</b> (no power / just plugged in) &rarr; Wake-on-LAN every <em>Retry interval</em>
+            until the TV appears on the network, then continues as below.</li>
+        <li><b>TV booting</b> (network up, firmware not ready) &rarr; waits, keeps sending Wake-on-LAN.</li>
+        <li><b>TV in standby</b> &rarr; Wake-on-LAN first (it can never switch the TV off); if the TV is still in
+            standby after a few seconds, <code>KEY_POWER</code> is sent. A second <code>KEY_POWER</code> is only
+            sent after 20&nbsp;s without effect.</li>
+        <li><b>TV already on</b> &rarr; no action.</li>
     </ul>
 
     <h3>Power-off behaviour</h3>
     <ul>
-        <li><b>TV offline</b> (already off) &rarr; no action, outputs <code>false</code> without error</li>
-        <li><b>TV on or standby</b> &rarr; <code>KEY_POWER</code> via WebSocket</li>
+        <li><b>TV standby / offline</b> &rarr; no action, outputs <code>false</code>.</li>
+        <li><b>TV on</b> &rarr; <code>KEY_POWER</code>, then waits until the TV reports standby/offline.</li>
+        <li>If the TV was just woken (e.g. switched on a moment ago) the node keeps watching it and switches
+            it off as soon as it comes up.</li>
     </ul>
+
+    <h3>Concurrency</h3>
+    <p>
+        The newest command always wins: an <code>off</code> arriving while the node is still turning the TV on
+        cancels the power-on. Repeated identical commands while one is running are ignored.
+    </p>
 
     <h3>Details</h3>
     <p>
         Configure the TV connection (IP, MAC, pairing token) in the
         <b>samsung-tv-config</b> configuration node.
-    </p>
-    <p>
-        After sending a power command the node does <em>not</em> wait for the TV to fully
-        transition &mdash; it reports the <em>intended</em> final state immediately.
-        Use a delay node or inject node if you need to verify the result afterwards.
     </p>
 </script>

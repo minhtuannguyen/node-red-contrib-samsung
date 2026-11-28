@@ -2,42 +2,69 @@
 
 const { sendWol } = require('../lib/wol');
 
-// Module-level constants — allocated once, shared across all node instances.
-const POWER_STATUS_LABELS = Object.freeze({
+const STATE_STATUS = Object.freeze({
     on:      Object.freeze({ fill: 'green',  shape: 'dot',  text: 'on' }),
     standby: Object.freeze({ fill: 'yellow', shape: 'ring', text: 'standby' }),
     booting: Object.freeze({ fill: 'blue',   shape: 'ring', text: 'booting' }),
     offline: Object.freeze({ fill: 'red',    shape: 'ring', text: 'offline' }),
 });
-
-// Valid msg.payload values — one Set for all instances.
-const VALID_INTENTS = new Set(['on', 'off', 'toggle', 'status']);
-
-// wantedStates arrays for pollForState — reused across all calls.
-const WANT_ON      = Object.freeze(['on']);
-const WANT_OFF     = Object.freeze(['standby', 'offline']);
-
-// Pre-frozen sendPowerKey result singletons for common paths.
-const RESULT_OK           = Object.freeze({ success: true,  wentOffline: false });
-const RESULT_WENT_OFFLINE = Object.freeze({ success: true,  wentOffline: true  });
-
-// Status objects shared across all instances — never mutated after creation.
-const STATUS_IDLE         = Object.freeze({ fill: 'grey',   shape: 'ring', text: 'idle' });
 const STATUS_CHECKING     = Object.freeze({ fill: 'yellow', shape: 'ring', text: 'checking…' });
 const STATUS_POWERING_ON  = Object.freeze({ fill: 'yellow', shape: 'ring', text: 'powering on…' });
 const STATUS_POWERING_OFF = Object.freeze({ fill: 'yellow', shape: 'ring', text: 'powering off…' });
-const STATUS_WAITING_ON   = Object.freeze({ fill: 'yellow', shape: 'ring', text: 'waiting for on…' });
-const STATUS_WAITING_OFF  = Object.freeze({ fill: 'yellow', shape: 'ring', text: 'waiting for off…' });
-const STATUS_TIMEOUT      = Object.freeze({ fill: 'red',    shape: 'ring', text: 'timeout' });
 const STATUS_NO_CFG       = Object.freeze({ fill: 'red',    shape: 'ring', text: 'no TV configured' });
-const STATUS_WOL_FAILED   = Object.freeze({ fill: 'red',    shape: 'dot',  text: 'WoL failed' });
-const STATUS_WOL_SENT     = Object.freeze({ fill: 'blue',   shape: 'ring', text: 'WoL sent' });
 const STATUS_ERROR        = Object.freeze({ fill: 'red',    shape: 'dot',  text: 'error' });
-const STATUS_WOL_WAITING  = Object.freeze({ fill: 'blue',   shape: 'ring', text: 'waiting…' });
 
-// Pure utility — no closure needed, defined once at module level.
+const VALID_INTENTS = new Set(['on', 'off', 'toggle', 'status']);
+
+// Poll cadence while driving the TV towards a target state.
+const POLL_MS = 2500;
+// After a power action in one direction, readings pointing the other way are not
+// trusted for this long (the REST PowerState lags behind the real panel state).
+const SETTLE_MS = 20000;
+// KEY_POWER is a toggle: a second press before the first took effect would undo it.
+const KEY_GAP_MS = 20000;
+const MAX_KEY_PRESSES = 2;
+// In standby, give a WoL packet this long to wake the TV before falling back to KEY_POWER.
+const WOL_GRACE_MS = 6000;
+// Standby must persist this long before KEY_POWER (filters transient 'standby' while booting).
+const STANDBY_MIN_MS = 2000;
+// Extra time granted once the TV shows up on the network during power-on.
+const REACHABLE_WINDOW_MS = 45000;
+const OFF_WINDOW_MS = 45000;
+// Consecutive identical background readings required before reporting a change.
+const MONITOR_CONFIRMATIONS = 2;
+const MONITOR_FIRST_TICK_MS = 10000;
+
+const CANCELLED = new Error('cancelled');
+
 function delay(ms) {
     return new Promise(resolve => setTimeout(resolve, ms));
+}
+
+// Cancellation token whose sleeps resolve immediately on cancel, so a preempted
+// operation stops within one network call instead of finishing its whole wait.
+function createOp() {
+    const wakers = new Set();
+    const op = {
+        cancelled: false,
+        cancel() {
+            op.cancelled = true;
+            for (const wake of wakers) wake();
+            wakers.clear();
+        },
+        check() {
+            if (op.cancelled) throw CANCELLED;
+        },
+        sleep(ms) {
+            return new Promise((resolve) => {
+                if (op.cancelled) { resolve(); return; }
+                const wake = () => { clearTimeout(timer); wakers.delete(wake); resolve(); };
+                const timer = setTimeout(wake, ms);
+                wakers.add(wake);
+            }).then(op.check);
+        },
+    };
+    return op;
 }
 
 module.exports = function (RED) {
@@ -45,595 +72,394 @@ module.exports = function (RED) {
         RED.nodes.createNode(this, config);
         const node = this;
 
-        node.configNode          = RED.nodes.getNode(config.tv);
-        node.defaultAction       = config.defaultAction || 'toggle';
-        // Default 12 retries: Samsung cold boot from mains power takes 60–90 s.
-        // 12 × 8 s = 96 s polling window; covers even slow models with margin.
-        node.wakeRetries         = Math.max(0, parseInt(config.wakeRetries, 10) || 12);
-        node.wakeRetryIntervalMs = Math.max(1000, (parseFloat(config.wakeRetryInterval) || 8) * 1000);
-        // Pre-compute once — same value for every message on this node instance.
-        // Formula: retries × (intervalMs + 3 500) + 65 000
-        //   Per waitForTvReady retry: delay(intervalMs) + ping(1 500) + getInfo(2 000) ≈ intervalMs + 3 500 ms.
-        // Overhead beyond waitForTvReady:
-        //   sendPowerKey ×3  = 3 × (connect 4 000 + sendKey 3 000 + delay 900 + gap 3 000) ≈ 33 000 ms
-        //   pollForState     = 10 × (3 000 delay + 3 500 getPowerState) ≈ 65 000 ms
-        //   Total non-retry overhead ≈ 65 000 ms safety margin.
-        node._overallTimeoutMs   = (node.wakeRetries * (node.wakeRetryIntervalMs + 3500)) + 65000;
+        node.configNode    = RED.nodes.getNode(config.tv);
+        node.defaultAction = config.defaultAction || 'toggle';
+
+        const parsedRetries  = parseInt(config.wakeRetries, 10);
+        const wakeRetries    = Number.isFinite(parsedRetries) ? Math.max(0, parsedRetries) : 12;
+        const wolIntervalMs  = Math.max(1000, (parseFloat(config.wakeRetryInterval) || 8) * 1000);
+        const wakeWindowMs   = wakeRetries * wolIntervalMs;
+        const parsedPoll     = parseFloat(config.pollInterval);
+        const pollIntervalMs = !Number.isFinite(parsedPoll) ? 30000
+            : parsedPoll > 0 ? Math.max(5, parsedPoll) * 1000 : 0;
 
         if (!node.configNode) {
             node.status(STATUS_NO_CFG);
             return;
         }
 
-        node.status(STATUS_IDLE);
-
-        // Cache remote once — it's stable for the lifetime of this node instance.
         const remote = node.configNode.remote;
+        const log = (m) => { if (node.configNode.enableLogging) node.log(m); };
 
-        // -----------------------------------------------------------------
-        // Concurrency + cancellation state
-        //
-        // `busy`         – prevents a second operation from starting while one
-        //                  is in progress.
-        // `_currentOpId` – generation counter for cancellation checks.
-        // `_overallTimer`– per-operation safety timeout handle.
-        // -----------------------------------------------------------------
-        let busy          = false;
-        let _currentOpId  = 0;
-        let _overallTimer = null;
+        let active      = null;  // { op, kind: 'power'|'status', wantOn: boolean|null, promise }
+        let opSeq       = 0;
+        let lastAction  = null;  // { on: boolean, at: ms } — last WoL / KEY_POWER sent by this node
+        let lastKnown   = null;  // last observed state
+        let reportedOn  = null;  // last on/off value sent on output 1
+        let closed      = false;
 
-        // Pre-built mutable status object for retry progress updates.
-        // fill/shape never change; only text does. Reusing avoids one allocation
-        // per retry iteration.
-        const _retryStatus = { fill: 'yellow', shape: 'ring', text: '' };
-        // Pre-compute the constant suffix, e.g. '/12…'.
-        const _retrySuffix  = '/' + node.wakeRetries + '\u2026';
+        function showState(state) {
+            node.status(STATE_STATUS[state] || STATE_STATUS.offline);
+        }
 
-        // Pre-build the send shim once (Node-RED < 1.0 compatibility).
-        const _sendShim = function () { node.send.apply(node, arguments); };
-
-        // Verbose debug logger — only emits when enableLogging is on in the config node.
-        // node.warn() calls are never gated; they are real operational warnings.
-        const log = (msg) => { if (node.configNode.enableLogging) node.log(msg); };
-
-        // Status auto-reset timer — clears transient statuses (e.g. STATUS_NO_POWER)
-        // so the node doesn't show a stale error state indefinitely.
-        let _statusTimer = null;
-
-        function scheduleIdle(ms) {
-            if (_statusTimer) clearTimeout(_statusTimer);
-            _statusTimer = setTimeout(() => { _statusTimer = null; node.status(STATUS_IDLE); }, ms);
+        function progress(text, start) {
+            node.status({ fill: 'yellow', shape: 'ring', text: text + ' (' + Math.round((Date.now() - start) / 1000) + 's)' });
         }
 
         // ------------------------------------------------------------------ //
-        // Helpers
+        // State detection
         // ------------------------------------------------------------------ //
 
-        /**
-         * Get current TV power state. Never throws.
-         * Returns: 'on' | 'standby' | 'booting' | 'offline'
-         */
-        async function getPowerState() {
-            const reachable = await remote.ping(1500);
-            if (!reachable) {
-                log('[samsung-power] ping → unreachable (offline)');
-                return 'offline';
-            }
-
+        /** @returns {Promise<'on'|'standby'|'booting'|'offline'>} never rejects */
+        async function probeState() {
+            if (!(await remote.ping(1500))) return 'offline';
             const info = await remote.getInfo();
-            if (!info) {
-                log('[samsung-power] ping → reachable, getInfo → no HTTP response (booting)');
-                return 'booting';
-            }
-
-            log('[samsung-power] ping → reachable, getInfo.PowerState → ' +
-                (info.rawPowerState === undefined ? 'FIELD ABSENT' : JSON.stringify(info.rawPowerState)) +
-                ' → state: ' + (info.powerState === null ? 'booting' : info.powerState === 'standby' ? 'standby' : 'on')
-            );
-
-            if (info.powerState === null) return 'booting';
-            if (info.powerState === 'standby') return 'standby';
-            return 'on';
-        }
-
-        /**
-         * Accurate power state for use at the start of every command.
-         *
-         * getPowerState() returns 'booting' whenever the NIC is reachable but
-         * the PowerState REST field is absent.  This happens on Samsung models
-         * that never populate that field — both when the TV is fully on AND when
-         * it is genuinely cold-booting.  A WebSocket probe is the only way to
-         * tell them apart:
-         *
-         *   WS connects → TV is ON (remote-control channel open).
-         *                 Models that go dark in eco-standby have NIC off in
-         *                 that state, so 'booting' + WS-open ≡ TV on.
-         *   WS fails    → TV is still cold-booting (firmware not ready).
-         *
-         * For all other raw states ('on', 'standby', 'offline') the probe is
-         * skipped — no extra cost on TVs with a working PowerState field.
-         *
-         * @returns {'on'|'standby'|'booting'|'offline'}
-         */
-        async function getActualPowerState() {
-            const raw = await getPowerState();
-            if (raw !== 'booting') return raw;
-
+            if (info && info.powerState === 'standby') return 'standby';
+            if (info && info.powerState) return 'on';
+            // NIC up but PowerState missing (cold boot, or model without that field):
+            // an open remote-control channel means the TV is on.
             try {
                 const { ws } = await node.configNode.connect();
                 remote.disconnect(ws);
-                log('[samsung-power] getActualPowerState: WS probe succeeded — TV is on (no PowerState field)');
                 return 'on';
             } catch (_) {
-                log('[samsung-power] getActualPowerState: WS probe failed — TV is genuinely cold-booting');
                 return 'booting';
             }
         }
 
-        /**
-         * Poll until TV reaches one of wantedStates, or maxAttempts exhausted.
-         * Special handling: if polling for 'on' and state is 'booting', try WS
-         * as fallback — some models never populate PowerState but WS works.
-         * @returns {string} last observed state
-         */
-        async function pollForState(wantedStates, intervalMs, maxAttempts, isCancelled) {
-            const wantOn = wantedStates.includes('on');
-            let lastState = 'offline';
-            for (let i = 0; i < maxAttempts; i++) {
-                await delay(intervalMs);
-                if (isCancelled()) return lastState;
-                lastState = await getPowerState();
-                if (isCancelled()) return lastState;
-                if (wantedStates.includes(lastState)) return lastState;
-
-                // PowerState absent but polling for 'on' — try WebSocket as fallback.
-                if (wantOn && lastState === 'booting') {
-                    // Pre-check cancellation — connect() blocks for up to 4 s; skip
-                    // the attempt entirely if we're already cancelled.
-                    if (isCancelled()) return lastState;
-                    try {
-                        const { ws } = await node.configNode.connect();
-                        remote.disconnect(ws);
-                        if (isCancelled()) return lastState;
-                        return 'on'; // WS confirmed display is active
-                    } catch (_) {
-                        if (isCancelled()) return lastState;
-                        // WS failed — still booting, continue polling
-                    }
-                }
+        async function readState(op, confirmOffline) {
+            let state = await probeState();
+            if (op) op.check();
+            if (state === 'offline' && confirmOffline) {
+                // A single lost TCP SYN (Wi-Fi) must not make a running TV look off.
+                if (op) await op.sleep(700); else await delay(700);
+                state = await probeState();
+                if (op) op.check();
             }
-            return lastState;
+            lastKnown = state;
+            log('[samsung-power] state=' + state);
+            return state;
         }
 
-        /**
-         * Wait until TV REST API reports a settled power state.
-         *
-         * Re-sends WoL only when state is 'offline' — 'booting' means the NIC
-         * is already up (TV has power), so WoL is pointless.
-         *
-         * For Samsung models that never populate the PowerState field the REST
-         * response always looks like 'booting' even when the TV is in standby.
-         * In that case we fall back to a WebSocket probe: if the WS remote-control
-         * channel opens, the TV is ready for KEY_POWER — return 'standby'.
-         * If WS fails the TV is still initialising — keep polling.
-         *
-         * This also handles Samsung's two-phase boot quirk where the NIC briefly
-         * comes up ('booting'), goes dark again ('offline'), then fully comes up
-         * ('booting' again). On the second 'booting' the WS is ready.
-         *
-         * @returns {'standby'|'on'|'offline'}
-         */
-        async function waitForTvReady(retries, intervalMs, mac, isCancelled) {
-            log('[samsung-power] waitForTvReady: ' + retries + ' retries × ' + intervalMs + 'ms');
-            for (let attempt = 1; attempt <= retries; attempt++) {
-                if (isCancelled()) return 'offline';
+        // ------------------------------------------------------------------ //
+        // Actions
+        // ------------------------------------------------------------------ //
 
-                _retryStatus.text = 'waiting for TV \u2014 ' + attempt + _retrySuffix;
-                node.status(_retryStatus);
-
-                await delay(intervalMs);
-                if (isCancelled()) return 'offline';
-
-                const state = await getPowerState();
-                log('[samsung-power] waitForTvReady attempt ' + attempt + '/' + retries + ': state=' + state);
-                if (isCancelled()) return 'offline';
-
-                // 'standby' or 'on' = firmware settled, PowerState field present.
-                if (state === 'standby' || state === 'on') {
-                    log('[samsung-power] waitForTvReady: TV ready, state=' + state);
-                    return state;
-                }
-
-                // 'booting' = TCP port reachable but PowerState field absent.
-                //
-                // Distinguishing genuine cold-boot from standby-without-PowerState
-                // via REST is impossible on models that never report PowerState.
-                // WebSocket is the discriminator:
-                //   WS connects → remote-control channel open → TV is ready.
-                //                 Return 'standby' so KEY_POWER is sent.
-                //   WS fails    → firmware not ready yet → keep polling.
-                if (state === 'booting') {
-                    try {
-                        const { ws } = await node.configNode.connect();
-                        remote.disconnect(ws);
-                        if (isCancelled()) return 'offline';
-                        log('[samsung-power] waitForTvReady: WS connected with PowerState absent — ' +
-                            'model does not report PowerState; assuming standby, will send KEY_POWER');
-                        return 'standby';
-                    } catch (_) {
-                        if (isCancelled()) return 'offline';
-                        // WS failed → still genuinely booting, continue polling
-                        log('[samsung-power] waitForTvReady attempt ' + attempt + ': WS probe failed — still booting');
-                    }
-                }
-
-                // Only re-send WoL when truly offline — 'booting' means NIC is
-                // already up so WoL is pointless.
-                if (mac && attempt < retries && state === 'offline') {
-                    try { await sendWol(mac); } catch (_) { /* best-effort */ }
-                    if (isCancelled()) return 'offline';
-                }
-            }
-            log('[samsung-power] waitForTvReady: exhausted all retries, returning offline');
-            return 'offline';
-        }
-        /**
-         * Connect to the TV and send KEY_POWER.
-         * If WS fails and TV is now unreachable → TV powered off (success).
-         * If WS fails and TV is still reachable → genuine error.
-         * @returns {{ success: boolean, wentOffline: boolean, error?: Error }}
-         */
-        async function sendPowerKey() {
+        async function wake(op, ctx) {
+            const mac = node.configNode.mac;
+            if (!mac) return false;
+            let sent = false;
             try {
-                const { ws } = await node.configNode.connect();
-                try {
-                    await remote.sendKey(ws, 'KEY_POWER');
-                    // Samsung firmware needs ~900 ms of open-socket time after
-                    // the key is sent before the connection closes.
-                    await delay(900);
-                } finally {
-                    remote.disconnect(ws);
-                }
-                return RESULT_OK;
+                await sendWol(mac);
+                lastAction = { on: true, at: Date.now() };
+                log('[samsung-power] WoL sent');
+                sent = true;
             } catch (err) {
-                const stillUp = await remote.ping(1000);
-                if (!stillUp) return RESULT_WENT_OFFLINE;
-                return { success: false, wentOffline: false, error: err };
+                if (!ctx.wolWarned) {
+                    ctx.wolWarned = true;
+                    node.warn('samsung-tv-power: Wake-on-LAN failed: ' + err.message);
+                }
+            }
+            op.check();
+            return sent;
+        }
+
+        /** @returns {Promise<boolean>} true if KEY_POWER was delivered */
+        async function pressPower(op, wantOn) {
+            let ws;
+            try {
+                ({ ws } = await node.configNode.connect());
+            } catch (err) {
+                op.check();
+                log('[samsung-power] KEY_POWER: connect failed — ' + err.message);
+                return false;
+            }
+            try {
+                op.check();
+                lastAction = { on: wantOn, at: Date.now() };
+                await remote.sendKey(ws, 'KEY_POWER');
+                log('[samsung-power] KEY_POWER sent (target ' + (wantOn ? 'on' : 'off') + ')');
+                // Samsung firmware drops the key if the socket closes too early.
+                await delay(900);
+                return true;
+            } catch (err) {
+                if (err === CANCELLED) throw err;
+                log('[samsung-power] KEY_POWER: send failed — ' + err.message);
+                return false;
+            } finally {
+                remote.disconnect(ws);
+            }
+        }
+
+        function settleUntil(wantOn) {
+            return lastAction && lastAction.on !== wantOn ? lastAction.at + SETTLE_MS : 0;
+        }
+
+        /**
+         * Drive the TV to 'on'. WoL is preferred because it only wakes and can never
+         * switch the TV off; KEY_POWER (a toggle) is used only after standby was
+         * observed long enough, with a minimum gap between presses.
+         */
+        async function turnOn(op, state) {
+            const start = Date.now();
+            const notBefore = settleUntil(true);
+            const ctx = { wolWarned: false };
+            const hasMac = !!node.configNode.mac;
+            let deadline = start + wakeWindowMs;
+            let reachable = false;
+            let lastWolAt = 0;
+            let standbySince = 0;
+            let keyPresses = 0;
+            let lastKeyAt = 0;
+
+            if (!hasMac && state === 'offline') {
+                node.warn('samsung-tv-power: no MAC configured — cannot send Wake-on-LAN, only waiting for the TV to appear');
+            }
+
+            for (;;) {
+                const now = Date.now();
+
+                if (state === 'on') {
+                    if (now >= notBefore) return { ok: true, state };
+                } else {
+                    if (state !== 'offline' && !reachable) {
+                        reachable = true;
+                        deadline = Math.max(deadline, now + REACHABLE_WINDOW_MS);
+                    }
+
+                    if (state === 'standby') {
+                        const entered = !standbySince;
+                        if (entered) standbySince = now;
+                        if ((entered || now - lastWolAt >= wolIntervalMs) && await wake(op, ctx)) lastWolAt = now;
+
+                        const grace = lastWolAt >= standbySince ? WOL_GRACE_MS : STANDBY_MIN_MS;
+                        if (now - standbySince >= grace && now - lastKeyAt >= KEY_GAP_MS && keyPresses < MAX_KEY_PRESSES) {
+                            progress('standby → KEY_POWER', start);
+                            if (await pressPower(op, true)) {
+                                keyPresses++;
+                                lastKeyAt = Date.now();
+                            }
+                        }
+                    } else {
+                        standbySince = 0;
+                        if (now - lastWolAt >= wolIntervalMs && await wake(op, ctx)) lastWolAt = now;
+                    }
+
+                    if (now >= deadline) {
+                        return {
+                            ok: false,
+                            state,
+                            error: state === 'offline'
+                                ? 'TV did not appear on the network within ' + Math.round((now - start) / 1000) + 's'
+                                : 'TV did not turn on (state: ' + state + ')',
+                        };
+                    }
+                }
+
+                progress(state === 'on' ? 'confirming on'
+                    : state === 'standby' ? 'waking from standby'
+                    : state === 'booting' ? 'TV booting'
+                    : hasMac ? 'waking (WoL)' : 'waiting for TV', start);
+                await op.sleep(POLL_MS);
+                state = await readState(op, false);
+            }
+        }
+
+        async function turnOnNoWait(op, state) {
+            if (state === 'standby') await pressPower(op, true);
+            else if (state !== 'on') await wake(op, { wolWarned: false });
+            return { ok: true, state, assumedOn: true };
+        }
+
+        async function turnOff(op, state) {
+            const start = Date.now();
+            const notBefore = settleUntil(false);
+            const deadline = Math.max(start + OFF_WINDOW_MS, notBefore);
+            let keyPresses = 0;
+            let lastKeyAt = 0;
+
+            for (;;) {
+                const now = Date.now();
+                // TV still coming up from a recent wake — wait to see where it settles.
+                const wakePending = state === 'booting' && lastAction && lastAction.on &&
+                    now - lastAction.at < wakeWindowMs + REACHABLE_WINDOW_MS;
+
+                if (state === 'on') {
+                    if (keyPresses < MAX_KEY_PRESSES && now - lastKeyAt >= KEY_GAP_MS) {
+                        progress('on → KEY_POWER', start);
+                        if (await pressPower(op, false)) {
+                            keyPresses++;
+                            lastKeyAt = Date.now();
+                        }
+                    }
+                } else if (now >= notBefore && !wakePending) {
+                    return { ok: true, state };
+                }
+
+                if (now >= deadline) {
+                    return state === 'on'
+                        ? { ok: false, state, error: 'TV did not turn off' }
+                        : { ok: true, state };
+                }
+
+                progress(state === 'on' ? 'waiting for off' : 'confirming off', start);
+                await op.sleep(POLL_MS);
+                state = await readState(op, false);
             }
         }
 
         // ------------------------------------------------------------------ //
-        // Input handler
+        // Operation runner — newest command wins, older one is cancelled
         // ------------------------------------------------------------------ //
 
-        node.on('input', async function (msg, send, done) {
-            send = send || _sendShim;
-            // Fallback for Node-RED < 1.0 (no done passed).
-            if (!done) {
-                const _origMsg = msg;
-                done = function (err) { if (err) node.error(err, _origMsg); };
-            }
+        async function execute(entry, topic, send, done) {
+            const op = entry.op;
+            try {
+                op.check();
+                node.status(STATUS_CHECKING);
+                const state = await readState(op, true);
 
-            // Extract only the fields we need from msg NOW, before any await.
-            // This allows the msg object itself to be GC'd by Node-RED.
+                if (entry.kind === 'status') {
+                    showState(state);
+                    reportedOn = state === 'on';
+                    send([{ payload: state === 'on', state, topic }, null]);
+                    done();
+                    return;
+                }
+
+                if (entry.wantOn === null) entry.wantOn = state !== 'on';
+                log('[samsung-power] target=' + (entry.wantOn ? 'on' : 'off') + ', initial state=' + state);
+                node.status(entry.wantOn ? STATUS_POWERING_ON : STATUS_POWERING_OFF);
+
+                let result;
+                if (!entry.wantOn) result = await turnOff(op, state);
+                else if (wakeRetries === 0) result = await turnOnNoWait(op, state);
+                else result = await turnOn(op, state);
+
+                const on = result.assumedOn === true || result.state === 'on';
+                reportedOn = on;
+                const out = { payload: on, state: result.state, topic };
+
+                if (result.ok) {
+                    showState(result.assumedOn ? 'booting' : result.state);
+                    send([out, null]);
+                } else {
+                    node.status({ fill: 'red', shape: 'dot', text: 'failed — ' + result.state });
+                    out.error = result.error;
+                    // Output 1 still carries the real state so HomeKit & co. stay in sync.
+                    send([out, { payload: null, status: 'error', error: result.error, state: result.state, topic }]);
+                }
+                done();
+            } catch (err) {
+                if (err === CANCELLED) {
+                    log('[samsung-power] operation superseded by a newer command');
+                    done();
+                    return;
+                }
+                node.status(STATUS_ERROR);
+                send([null, { payload: null, status: 'error', error: err.message, topic }]);
+                done(err);
+            } finally {
+                if (active === entry) active = null;
+            }
+        }
+
+        function start(kind, wantOn, topic, send, done) {
+            const prev = active;
+            const entry = { op: createOp(), kind, wantOn, promise: null };
+            active = entry;
+            opSeq++;
+            if (prev) prev.op.cancel();
+            // Wait for the cancelled operation to unwind so two operations never talk to the TV at once.
+            entry.promise = (prev ? prev.promise : Promise.resolve())
+                .then(() => execute(entry, topic, send, done));
+        }
+
+        node.on('input', function (msg, send, done) {
+            send = send || function () { node.send.apply(node, arguments); };
+            done = done || function (err) { if (err) node.error(err, msg); };
             const topic = msg.topic;
 
-            // Cancel any pending status auto-reset before starting a real operation.
-            if (_statusTimer) { clearTimeout(_statusTimer); _statusTimer = null; }
+            let intent = typeof msg.payload === 'string' ? msg.payload.trim().toLowerCase() : msg.payload;
+            if (intent === true || intent === 1) intent = 'on';
+            else if (intent === false || intent === 0) intent = 'off';
+            else if (!VALID_INTENTS.has(intent)) intent = node.defaultAction;
 
-            // --- Concurrency guard ---
-            // Messages arriving while an operation is running get immediate
-            // rejection to output 2; Node-RED stays responsive for other flows.
-            if (busy) {
-                node.warn('samsung-tv-power: operation already in progress, ignoring message');
-                send([null, { payload: null, status: 'busy', error: 'operation in progress', topic }]);
+            if (intent === 'status') {
+                if (active) {
+                    const state = lastKnown || 'offline';
+                    send([{ payload: state === 'on', state, topic }, null]);
+                    done();
+                } else {
+                    start('status', null, topic, send, done);
+                }
+                return;
+            }
+
+            let wantOn = intent === 'on' ? true : intent === 'off' ? false : null;
+            const running = active && active.kind === 'power' && active.wantOn !== null ? active.wantOn : null;
+            if (wantOn === null && running !== null) wantOn = !running;
+
+            if (wantOn !== null && wantOn === running) {
+                log('[samsung-power] already turning ' + (wantOn ? 'on' : 'off') + ', duplicate command ignored');
                 done();
                 return;
             }
-            busy = true;
 
-            // Capture generation for this operation.
-            const opId = ++_currentOpId;
-            const isCancelled = () => _currentOpId !== opId;
-
-            // Safety timeout — value pre-computed at node init.
-            let timedOut = false;
-            _overallTimer = setTimeout(() => {
-                timedOut = true;
-                _currentOpId++;
-                busy = false;
-                _overallTimer = null;
-                node.status(STATUS_TIMEOUT);
-                send([null, { payload: null, status: 'error', error: 'timeout', topic }]);
-                done(new Error('Power node timed out after ' + node._overallTimeoutMs + 'ms'));
-            }, node._overallTimeoutMs);
-
-            // finish() — must be called on EVERY exit path.
-            const finish = (fn) => {
-                if (timedOut) return;           // timeout already sent + called done()
-                if (isCancelled()) {            // node was closed mid-operation
-                    clearTimeout(_overallTimer);
-                    _overallTimer = null;
-                    busy = false;
-                    done();
-                    return;
-                }
-                clearTimeout(_overallTimer);
-                _overallTimer = null;
-                busy = false;
-                fn();
-            };
-
-            // --- Resolve intent ---
-            let intent = msg.payload;
-            // Valid numeric intents: 0 (off) and 1 (on) only.
-            // Timestamps, HomeKit Active values, etc. fall back to defaultAction.
-            const isValid = intent === true || intent === false ||
-                intent === 0 || intent === 1 ||
-                (typeof intent === 'string' && VALID_INTENTS.has(intent));
-            if (!isValid) intent = node.defaultAction;
-            msg = null; // eslint-disable-line no-param-reassign
-
-            // --- Read current state ---
-            // getActualPowerState() resolves the ambiguous 'booting' state
-            // (NIC up, PowerState field absent) via a WS probe before any
-            // action is taken, so wantOn and alreadyDone are always accurate.
-            node.status(STATUS_CHECKING);
-            log('[samsung-power] reading initial state, intent=' + intent);
-            const currentState = await getActualPowerState();
-            log('[samsung-power] initial state=' + currentState + ', intent=' + intent);
-            if (isCancelled()) { finish(() => done()); return; }
-
-            // --- Status query — no action ---
-            if (intent === 'status') {
-                node.status(POWER_STATUS_LABELS[currentState]);
-                finish(() => {
-                    send([{ payload: currentState === 'on', state: currentState, topic }, null]);
-                    done();
-                });
-                return;
-            }
-
-            // --- Resolve wantOn ---
-            // State semantics:
-            //   'offline' = hard-off (no power)   → "off" to the user
-            //   'booting' = cold-booting           → "off" to the user (NIC up, display dark)
-            //   'standby' = soft-off               → "off" to the user
-            //   'on'      = active                 → "on"  to the user
-            let wantOn;
-            if (intent === true || intent === 'on' || intent === 1) {
-                wantOn = true;
-            } else if (intent === false || intent === 'off' || intent === 0) {
-                wantOn = false;
-            } else { // 'toggle'
-                wantOn = currentState !== 'on';
-            }
-
-            // --- Already in the desired state? ---
-            // By this point currentState is accurate: getActualPowerState() has
-            // already resolved 'booting' via WS probe, so 'booting' here means
-            // the TV is genuinely cold-booting (WS failed) — effectively off.
-            const alreadyDone = wantOn
-                ? currentState === 'on'
-                : currentState === 'standby' || currentState === 'offline' || currentState === 'booting';
-
-            if (alreadyDone) {
-                node.status(POWER_STATUS_LABELS[currentState]);
-                finish(() => {
-                    send([{ payload: currentState === 'on', state: currentState, topic }, null]);
-                    done();
-                });
-                return;
-            }
-
-            node.status(wantOn ? STATUS_POWERING_ON : STATUS_POWERING_OFF);
-
-            // =================== POWER ON ===================
-            if (wantOn) {
-
-                if (currentState === 'offline' || currentState === 'booting') {
-                    const mac = node.configNode.mac;
-                    let wolSent = false;
-
-                    // Only send WoL when the TV is fully offline (NIC dark).
-                    // 'booting' means the NIC is already up — WoL is pointless.
-                    if (currentState === 'offline') {
-                        if (!mac) {
-                            node.warn('samsung-tv-power: no MAC configured — will wait for TV to appear on network (no Wake-on-LAN)');
-                        } else {
-                            try {
-                                await sendWol(mac);
-                                wolSent = true;
-                            } catch (err) {
-                                node.status(STATUS_WOL_FAILED);
-                                finish(() => {
-                                    send([null, { payload: null, status: 'error', error: 'WoL failed: ' + err.message, topic }]);
-                                    done(err);
-                                });
-                                return;
-                            }
-                            if (isCancelled()) { finish(() => done()); return; }
-                        }
-                    }
-
-                    if (node.wakeRetries === 0) {
-                        // Fire-and-forget mode — don't wait for TV to boot.
-                        node.status(wolSent ? STATUS_WOL_SENT : STATUS_WOL_WAITING);
-                        finish(() => {
-                            send([{ payload: true, state: 'booting', status: wolSent ? 'wol-sent' : 'waiting', topic }, null]);
-                            done();
-                        });
-                        return;
-                    }
-
-                    // Wait until the TV's REST API + WS confirm it is ready.
-                    // 'booting' here means getActualPowerState() already ran the WS
-                    // probe and it failed — the TV is genuinely cold-booting.
-                    // waitForTvReady will retry until WS opens (or retries exhausted).
-                    const readyState = await waitForTvReady(
-                        node.wakeRetries,
-                        node.wakeRetryIntervalMs,
-                        mac || null,
-                        isCancelled
-                    );
-
-                    if (isCancelled()) { finish(() => done()); return; }
-
-                    if (readyState === 'offline') {
-                        node.status(POWER_STATUS_LABELS.offline);
-                        finish(() => {
-                            send([null, {
-                                payload: null, status: 'error',
-                                error: `TV did not become ready after ${node.wakeRetries} retries`,
-                                topic,
-                            }]);
-                            done();
-                        });
-                        return;
-                    }
-
-                    if (readyState === 'on') {
-                        // TV firmware set to power-on-after-power-loss — no KEY_POWER needed.
-                        node.status(POWER_STATUS_LABELS.on);
-                        finish(() => {
-                            send([{ payload: true, state: 'on', topic }, null]);
-                            done();
-                        });
-                        return;
-                    }
-
-                    // readyState === 'standby' — TV is ready, fall through to KEY_POWER.
-                    node.status(STATUS_POWERING_ON);
-                }
-
-                // currentState was 'standby' at arrival,
-                // OR TV just cold-booted to 'standby' and fell through.
-                // Retry KEY_POWER up to 3 times — WS may need a moment to open.
-                let result;
-                for (let keyAttempt = 0; keyAttempt < 3; keyAttempt++) {
-                    result = await sendPowerKey();
-                    if (isCancelled()) { finish(() => done()); return; }
-                    if (result.success || result.wentOffline) break;
-                    node.status({ fill: 'yellow', shape: 'ring', text: 'KEY_POWER retry ' + (keyAttempt + 1) + '/3\u2026' });
-                    await delay(3000);
-                    if (isCancelled()) { finish(() => done()); return; }
-                }
-
-                if (!result.success) {
-                    const recheckState = await getPowerState();
-                    if (isCancelled()) { finish(() => done()); return; }
-                    node.status(POWER_STATUS_LABELS[recheckState] || POWER_STATUS_LABELS.offline);
-                    finish(() => {
-                        send([null, { payload: null, status: 'error', error: result.error ? result.error.message : 'send failed', state: recheckState, topic }]);
-                        done(result.error || undefined);
-                    });
-                    return;
-                }
-
-                if (result.wentOffline) {
-                    node.status(POWER_STATUS_LABELS.offline);
-                    finish(() => {
-                        send([null, { payload: null, status: 'error', error: 'TV went offline unexpectedly during power-on', state: 'offline', topic }]);
-                        done();
-                    });
-                    return;
-                }
-
-                // KEY_POWER sent. Poll until REST confirms 'on' (3–15 s typical).
-                node.status(STATUS_WAITING_ON);
-                const verifiedState = await pollForState(WANT_ON, 3000, 10, isCancelled);
-                if (isCancelled()) { finish(() => done()); return; }
-
-                if (verifiedState === 'on') {
-                    node.status(POWER_STATUS_LABELS.on);
-                    finish(() => {
-                        send([{ payload: true, state: 'on', topic }, null]);
-                        done();
-                    });
-                } else {
-                    node.status(POWER_STATUS_LABELS[verifiedState] || POWER_STATUS_LABELS.offline);
-                    finish(() => {
-                        send([null, { payload: null, state: verifiedState, status: 'error', error: 'TV did not turn on in time', topic }]);
-                        done();
-                    });
-                }
-
-            // =================== POWER OFF ===================
-            } else {
-                // currentState is 'on', or 'booting' where the WS probe above confirmed
-                // the TV is on (models that never populate the PowerState REST field).
-                const result = await sendPowerKey();
-                if (isCancelled()) { finish(() => done()); return; }
-
-                if (!result.success) {
-                    node.status(STATUS_ERROR);
-                    finish(() => {
-                        send([null, { payload: null, status: 'error', error: result.error ? result.error.message : 'send failed', topic }]);
-                        done(result.error || undefined);
-                    });
-                    return;
-                }
-
-                if (result.wentOffline) {
-                    // TV hard-powered off during connect — valid "off".
-                    node.status(POWER_STATUS_LABELS.offline);
-                    finish(() => {
-                        send([{ payload: false, state: 'offline', topic }, null]);
-                        done();
-                    });
-                    return;
-                }
-
-                // KEY_POWER sent — poll for standby/offline (usually 2–4 s).
-                node.status(STATUS_WAITING_OFF);
-                let verifiedState = await pollForState(WANT_OFF, 2000, 10, isCancelled);
-                if (isCancelled()) { finish(() => done()); return; }
-
-                // On models without a PowerState REST field the TV may stay NIC-up
-                // while its display turns off (normal standby, not eco-standby).
-                // pollForState sees 'booting' the whole time and never matches
-                // WANT_OFF.  A final WS probe resolves the ambiguity:
-                //   WS fails    → remote-control channel closed → TV is off.
-                //   WS connects → TV is still on, KEY_POWER was not accepted.
-                if (verifiedState === 'booting') {
-                    try {
-                        const { ws } = await node.configNode.connect();
-                        remote.disconnect(ws);
-                        log('[samsung-power] power-off verify: WS probe connected — TV still on');
-                        // verifiedState stays 'booting' → error path below
-                    } catch (_) {
-                        log('[samsung-power] power-off verify: WS probe failed — TV is off (no PowerState field)');
-                        verifiedState = 'standby'; // remote-control down = effectively off
-                    }
-                    if (isCancelled()) { finish(() => done()); return; }
-                }
-
-                node.status(POWER_STATUS_LABELS[verifiedState] || POWER_STATUS_LABELS.standby);
-                finish(() => {
-                    if (verifiedState === 'standby' || verifiedState === 'offline') {
-                        // standby or offline — both are "off" to the caller
-                        send([{ payload: false, state: verifiedState, topic }, null]);
-                    } else {
-                        // 'on' or 'booting' (WS still open) — KEY_POWER not accepted
-                        send([null, { payload: null, state: verifiedState, status: 'error', error: 'TV did not turn off in time', topic }]);
-                    }
-                    done();
-                });
-            }
+            start('power', wantOn, topic, send, done);
         });
 
-        node.on('close', function () {
-            // Invalidate any in-flight operation.
-            _currentOpId++;
-            busy = false;
-            if (_overallTimer) {
-                clearTimeout(_overallTimer);
-                _overallTimer = null;
+        // ------------------------------------------------------------------ //
+        // Background monitor — reports state changes made outside this node
+        // (TV remote, auto-off, power loss) on output 1.
+        // ------------------------------------------------------------------ //
+
+        let monitorTimer = null;
+        let candidateOn = null;
+        let candidateCount = 0;
+
+        async function monitorTick() {
+            monitorTimer = null;
+            if (!active) {
+                const seq = opSeq;
+                try {
+                    const state = await readState(null, true);
+                    if (!closed && !active && seq === opSeq) {
+                        showState(state);
+                        const on = state === 'on';
+                        if (on === reportedOn) {
+                            candidateOn = null;
+                            candidateCount = 0;
+                        } else {
+                            candidateCount = on === candidateOn ? candidateCount + 1 : 1;
+                            candidateOn = on;
+                            if (reportedOn === null || candidateCount >= MONITOR_CONFIRMATIONS) {
+                                reportedOn = on;
+                                candidateOn = null;
+                                candidateCount = 0;
+                                log('[samsung-power] monitor: TV is now ' + state);
+                                node.send([{ payload: on, state, source: 'monitor' }, null]);
+                            }
+                        }
+                    }
+                } catch (err) {
+                    log('[samsung-power] monitor error: ' + err.message);
+                }
             }
-            if (_statusTimer) {
-                clearTimeout(_statusTimer);
-                _statusTimer = null;
-            }
+            if (!closed) monitorTimer = setTimeout(monitorTick, pollIntervalMs);
+        }
+
+        node.status({ fill: 'grey', shape: 'ring', text: 'idle' });
+        if (pollIntervalMs > 0) {
+            monitorTimer = setTimeout(monitorTick, Math.min(pollIntervalMs, MONITOR_FIRST_TICK_MS));
+        }
+
+        node.on('close', function (removed, done) {
+            closed = true;
+            if (monitorTimer) clearTimeout(monitorTimer);
+            monitorTimer = null;
+            if (active) active.op.cancel();
+            done();
         });
     }
 
