@@ -17,25 +17,27 @@ const STATUS_ERROR        = Object.freeze({ fill: 'red',    shape: 'dot',  text:
 const VALID_INTENTS = new Set(['on', 'off', 'toggle', 'status']);
 
 // Poll cadence while driving the TV towards a target state.
-const POLL_MS = 2500;
-// After a power action in one direction, readings pointing the other way are not
-// trusted for this long (the REST PowerState lags behind the real panel state).
-const SETTLE_MS = 20000;
+const POLL_MS = 1000;
+// Faster cadence right after a key press, when the transition is expected within seconds.
+const FAST_POLL_MS = 500;
+const FAST_POLL_WINDOW_MS = 10000;
+// After a power action, readings pointing the other way are not trusted for this long
+// (measured: Mute stays 0 for ~4 s after an off-key, standby lasts ~3 s after an on-key).
+const SETTLE_MS = 8000;
 // KEY_POWER is a toggle: a second press before the first took effect would undo it.
-const KEY_GAP_MS = 20000;
+const KEY_GAP_MS = 10000;
 const MAX_KEY_PRESSES = 2;
-// In standby, give a WoL packet this long to wake the TV before falling back to KEY_POWER.
-const WOL_GRACE_MS = 4000;
+// TV just appeared in standby after being down: it may still be waking from our WoL.
+const APPEAR_GRACE_MS = 2500;
 // Must stay below the ~50 s DMR outage of a real power-off and above the monitor poll interval.
 const MUTED_ON_WINDOW_MS = 40000;
-// Standby must persist this long before KEY_POWER (filters transient 'standby' while booting).
-const STANDBY_MIN_MS = 2000;
 // Extra time granted once the TV shows up on the network during power-on.
 const REACHABLE_WINDOW_MS = 45000;
 const OFF_WINDOW_MS = 45000;
 // Consecutive identical background readings required before reporting a change.
 const MONITOR_CONFIRMATIONS = 2;
 const MONITOR_FIRST_TICK_MS = 10000;
+const MONITOR_CONFIRM_MS = 3000;
 
 const CANCELLED = new Error('cancelled');
 
@@ -47,15 +49,23 @@ function delay(ms) {
 // operation stops within one network call instead of finishing its whole wait.
 function createOp() {
     const wakers = new Set();
+    let rejectCancelled;
+    const cancelledP = new Promise((_, reject) => { rejectCancelled = reject; });
+    cancelledP.catch(() => {});
     const op = {
         cancelled: false,
         cancel() {
             op.cancelled = true;
+            rejectCancelled(CANCELLED);
             for (const wake of wakers) wake();
             wakers.clear();
         },
         check() {
             if (op.cancelled) throw CANCELLED;
+        },
+        // Rejects with CANCELLED as soon as the op is cancelled, without waiting for `promise`.
+        race(promise) {
+            return Promise.race([promise, cancelledP]);
         },
         sleep(ms) {
             return new Promise((resolve) => {
@@ -82,7 +92,7 @@ module.exports = function (RED) {
         const wolIntervalMs  = Math.max(1000, (parseFloat(config.wakeRetryInterval) || 8) * 1000);
         const wakeWindowMs   = wakeRetries * wolIntervalMs;
         const parsedPoll     = parseFloat(config.pollInterval);
-        const pollIntervalMs = !Number.isFinite(parsedPoll) ? 30000
+        const pollIntervalMs = !Number.isFinite(parsedPoll) ? 15000
             : parsedPoll > 0 ? Math.max(5, parsedPoll) * 1000 : 0;
 
         if (!node.configNode) {
@@ -95,7 +105,8 @@ module.exports = function (RED) {
 
         let active      = null;  // { op, kind: 'power'|'status', wantOn: boolean|null, promise }
         let opSeq       = 0;
-        let lastAction  = null;  // { on: boolean, at: ms } — last WoL / KEY_POWER sent by this node
+        let lastAction  = null;  // { on: boolean, at: ms } — last KEY_POWER sent by this node
+        let lastWakeAt  = 0;     // last WoL packet sent (never counts as a power-off/on key)
         let lastKnown   = null;  // last observed state
         let reportedOn  = null;  // last on/off value sent on output 1
         let onSeenAt    = 0;     // last 'on' reading with no DMR outage since
@@ -142,12 +153,12 @@ module.exports = function (RED) {
         }
 
         async function readState(op, confirmOffline) {
-            let state = await probeState();
+            let state = await (op ? op.race(probeState()) : probeState());
             if (op) op.check();
             if (state === 'offline' && confirmOffline) {
                 // A single lost TCP SYN (Wi-Fi) must not make a running TV look off.
                 if (op) await op.sleep(700); else await delay(700);
-                state = await probeState();
+                state = await (op ? op.race(probeState()) : probeState());
                 if (op) op.check();
             }
             lastKnown = state;
@@ -165,7 +176,7 @@ module.exports = function (RED) {
             let sent = false;
             try {
                 await sendWol(mac);
-                lastAction = { on: true, at: Date.now() };
+                lastWakeAt = ctx.lastWolAt = Date.now();
                 log('[samsung-power] WoL sent');
                 sent = true;
             } catch (err) {
@@ -179,29 +190,42 @@ module.exports = function (RED) {
         }
 
         /** @returns {Promise<boolean>} true if KEY_POWER was delivered */
-        async function pressPower(op, wantOn) {
-            let ws;
-            try {
-                ({ ws } = await node.configNode.connect());
-            } catch (err) {
+        async function pressPower(op, wantOn, ctx) {
+            // ctx.preconnect stays set until resolved, so dropPreconnect() can clean up if we are cancelled.
+            let ws = ctx.preconnect ? await op.race(ctx.preconnect) : null;
+            ctx.preconnect = null;
+            if (ws && ws.readyState !== ws.OPEN) {
+                remote.disconnect(ws);
+                ws = null;
+            }
+            if (!ws) {
                 op.check();
-                log('[samsung-power] KEY_POWER: connect failed — ' + err.message);
-                return false;
+                const connecting = node.configNode.connect();
+                try {
+                    ({ ws } = await op.race(connecting));
+                } catch (err) {
+                    if (err === CANCELLED) {
+                        connecting.then((r) => remote.disconnect(r.ws), () => {});
+                        throw err;
+                    }
+                    log('[samsung-power] KEY_POWER: connect failed — ' + err.message);
+                    return false;
+                }
             }
             try {
                 op.check();
                 lastAction = { on: wantOn, at: Date.now() };
                 await remote.sendKey(ws, 'KEY_POWER');
                 log('[samsung-power] KEY_POWER sent (target ' + (wantOn ? 'on' : 'off') + ')');
-                // Samsung firmware drops the key if the socket closes too early.
-                await delay(900);
                 return true;
             } catch (err) {
                 if (err === CANCELLED) throw err;
                 log('[samsung-power] KEY_POWER: send failed — ' + err.message);
                 return false;
             } finally {
-                remote.disconnect(ws);
+                // Samsung firmware drops the key if the socket closes too early.
+                const sock = ws;
+                setTimeout(() => remote.disconnect(sock), 900);
             }
         }
 
@@ -209,20 +233,33 @@ module.exports = function (RED) {
             return lastAction && lastAction.on !== wantOn ? lastAction.at + SETTLE_MS : 0;
         }
 
+        function pollDelay() {
+            return lastAction && Date.now() - lastAction.at < FAST_POLL_WINDOW_MS ? FAST_POLL_MS : POLL_MS;
+        }
+
+        const connectQuiet = () => node.configNode.connect().then((r) => r.ws, () => null);
+
+        // A pre-opened channel is useless once the TV went down; don't let pressPower wait on it.
+        function dropPreconnect(ctx) {
+            if (!ctx.preconnect) return;
+            ctx.preconnect.then((ws) => { if (ws) remote.disconnect(ws); });
+            ctx.preconnect = null;
+        }
+
         /**
          * Drive the TV to 'on'. WoL is preferred because it only wakes and can never
          * switch the TV off; KEY_POWER (a toggle) is used only after standby was
          * observed long enough, with a minimum gap between presses.
          */
-        async function turnOn(op, state) {
+        async function turnOn(op, state, ctx) {
             const start = Date.now();
             const notBefore = settleUntil(true);
-            const ctx = { wolWarned: false };
             const hasMac = !!node.configNode.mac;
             let deadline = start + wakeWindowMs;
             let reachable = false;
-            let lastWolAt = 0;
+            let prevState = null;
             let standbySince = 0;
+            let standbyGrace = 0;
             let keyPresses = 0;
             let lastKeyAt = 0;
 
@@ -242,21 +279,24 @@ module.exports = function (RED) {
                     }
 
                     if (state === 'standby') {
-                        const entered = !standbySince;
-                        if (entered) standbySince = now;
-                        if ((entered || now - lastWolAt >= wolIntervalMs) && await wake(op, ctx)) lastWolAt = now;
-
-                        const grace = lastWolAt >= standbySince ? WOL_GRACE_MS : STANDBY_MIN_MS;
-                        if (now - standbySince >= grace && now - lastKeyAt >= KEY_GAP_MS && keyPresses < MAX_KEY_PRESSES) {
+                        // WoL does nothing in (warm) standby — KEY_POWER right away.
+                        if (!standbySince) {
+                            standbySince = now;
+                            standbyGrace = prevState === 'offline' || prevState === 'booting' ? APPEAR_GRACE_MS : 0;
+                        }
+                        // Open the channel during the grace period so the key goes out the moment it ends.
+                        if (standbyGrace > 0 && !ctx.preconnect) ctx.preconnect = connectQuiet();
+                        if (now - standbySince >= standbyGrace && now - lastKeyAt >= KEY_GAP_MS && keyPresses < MAX_KEY_PRESSES) {
                             progress('standby → KEY_POWER', start);
-                            if (await pressPower(op, true)) {
+                            if (await pressPower(op, true, ctx)) {
                                 keyPresses++;
                                 lastKeyAt = Date.now();
                             }
                         }
                     } else {
                         standbySince = 0;
-                        if (now - lastWolAt >= wolIntervalMs && await wake(op, ctx)) lastWolAt = now;
+                        dropPreconnect(ctx);
+                        if (now - ctx.lastWolAt >= wolIntervalMs) await wake(op, ctx);
                     }
 
                     if (now >= deadline) {
@@ -274,18 +314,18 @@ module.exports = function (RED) {
                     : state === 'standby' ? 'waking from standby'
                     : state === 'booting' ? 'TV booting'
                     : hasMac ? 'waking (WoL)' : 'waiting for TV', start);
-                await op.sleep(POLL_MS);
+                await op.sleep(pollDelay());
+                prevState = state;
                 state = await readState(op, false);
             }
         }
 
-        async function turnOnNoWait(op, state) {
-            if (state === 'standby') await pressPower(op, true);
-            else if (state !== 'on') await wake(op, { wolWarned: false });
+        async function turnOnNoWait(op, state, ctx) {
+            if (state === 'standby') await pressPower(op, true, ctx);
             return { ok: true, state, assumedOn: true };
         }
 
-        async function turnOff(op, state) {
+        async function turnOff(op, state, ctx) {
             const start = Date.now();
             const notBefore = settleUntil(false);
             const deadline = Math.max(start + OFF_WINDOW_MS, notBefore);
@@ -295,13 +335,14 @@ module.exports = function (RED) {
             for (;;) {
                 const now = Date.now();
                 // TV still coming up from a recent wake — wait to see where it settles.
-                const wakePending = state === 'booting' && lastAction && lastAction.on &&
-                    now - lastAction.at < wakeWindowMs + REACHABLE_WINDOW_MS;
+                const lastWake = Math.max(lastWakeAt, lastAction && lastAction.on ? lastAction.at : 0);
+                const wakePending = state === 'booting' && lastWake > 0 &&
+                    now - lastWake < wakeWindowMs + REACHABLE_WINDOW_MS;
 
                 if (state === 'on') {
                     if (keyPresses < MAX_KEY_PRESSES && now - lastKeyAt >= KEY_GAP_MS) {
                         progress('on → KEY_POWER', start);
-                        if (await pressPower(op, false)) {
+                        if (await pressPower(op, false, ctx)) {
                             keyPresses++;
                             lastKeyAt = Date.now();
                         }
@@ -317,7 +358,7 @@ module.exports = function (RED) {
                 }
 
                 progress(state === 'on' ? 'waiting for off' : 'confirming off', start);
-                await op.sleep(POLL_MS);
+                await op.sleep(pollDelay());
                 state = await readState(op, false);
             }
         }
@@ -328,10 +369,18 @@ module.exports = function (RED) {
 
         async function execute(entry, topic, send, done) {
             const op = entry.op;
+            const ctx = { wolWarned: false, lastWolAt: 0, preconnect: null };
             try {
                 op.check();
                 node.status(STATUS_CHECKING);
-                const state = await readState(op, true);
+                if (entry.kind === 'power') {
+                    // Open the remote channel while the state is read, so a KEY_POWER can go out immediately.
+                    ctx.preconnect = connectQuiet();
+                    // WoL is harmless when the TV is already up — sending it first saves a full state read from deep standby.
+                    // Skipped right after an off-key: the TV is still shutting down and the key's settle window applies.
+                    if (entry.wantOn === true && Date.now() >= settleUntil(true)) await wake(op, ctx);
+                }
+                const state = await readState(op, entry.wantOn !== true);
 
                 if (entry.kind === 'status') {
                     showState(state);
@@ -346,9 +395,9 @@ module.exports = function (RED) {
                 node.status(entry.wantOn ? STATUS_POWERING_ON : STATUS_POWERING_OFF);
 
                 let result;
-                if (!entry.wantOn) result = await turnOff(op, state);
-                else if (wakeRetries === 0) result = await turnOnNoWait(op, state);
-                else result = await turnOn(op, state);
+                if (!entry.wantOn) result = await turnOff(op, state, ctx);
+                else if (wakeRetries === 0) result = await turnOnNoWait(op, state, ctx);
+                else result = await turnOn(op, state, ctx);
 
                 const on = result.assumedOn === true || result.state === 'on';
                 reportedOn = on;
@@ -374,6 +423,7 @@ module.exports = function (RED) {
                 send([null, { payload: null, status: 'error', error: err.message, topic }]);
                 done(err);
             } finally {
+                dropPreconnect(ctx);
                 if (active === entry) active = null;
             }
         }
@@ -460,7 +510,7 @@ module.exports = function (RED) {
                     log('[samsung-power] monitor error: ' + err.message);
                 }
             }
-            if (!closed) monitorTimer = setTimeout(monitorTick, pollIntervalMs);
+            if (!closed) monitorTimer = setTimeout(monitorTick, candidateCount > 0 ? MONITOR_CONFIRM_MS : pollIntervalMs);
         }
 
         node.status({ fill: 'grey', shape: 'ring', text: 'idle' });
